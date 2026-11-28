@@ -28,19 +28,16 @@ async def wait_for_node(node_id: str, timeout: float = 20.0):
 async def test_transparency():
     print("\n=== TEST 1: Fragmentation & Location Transparency ===")
     async with httpx.AsyncClient(timeout=5.0) as client:
-        # 1. Ask Node 2 (even) for odd trip_id=1 -> must route to Node 3
         r_odd = await client.get(f"{NODES['2']}/trips/1")
         assert r_odd.status_code == 200, f"Expected 200, got {r_odd.status_code}"
         assert r_odd.json()["served_by_node"] == "3"
         print("[PASS] Node 2 transparently routed odd trip_id=1 to Node 3")
 
-        # 2. Ask Node 3 (odd) for even trip_id=2 -> must route to Node 2
         r_even = await client.get(f"{NODES['3']}/trips/2")
         assert r_even.status_code == 200
         assert r_even.json()["served_by_node"] == "2"
         print("[PASS] Node 3 transparently routed even trip_id=2 to Node 2")
 
-        # 3. Insert new odd trip_id=10001 via Node 3 -> must replicate to Node 1
         new_trip = {"trip_id": 10001, "fare_amount": 42.5, "total_amount": 45.0}
         r_ins = await client.post(f"{NODES['3']}/trips", json=new_trip)
         assert r_ins.status_code == 201 and r_ins.json()["replicated_immediately"] is True
@@ -49,7 +46,6 @@ async def test_transparency():
         assert r_n1.status_code == 200 and r_n1.json()["served_by_node"] == "1"
         print("[PASS] Inserted trip_id=10001 on Node 3 and verified replica on Node 1")
 
-        # 4. Delete trip_id=10001 via Node 1 -> must delete on both Node 1 and Node 3
         r_del = await client.delete(f"{NODES['1']}/trips/10001")
         assert r_del.status_code == 200 and r_del.json()["replicated_immediately"] is True
 
@@ -67,7 +63,6 @@ async def test_concurrency():
             headers = {"X-Isolation-Level": iso}
             tasks = []
 
-            # Launch 8 concurrent updates (4 on Node 1, 4 on Node 2) + 4 concurrent reads on trip_id=20
             for i in range(1, 9):
                 target_node = "1" if i % 2 == 1 else "2"
                 payload = {"fare_amount": round(20.0 + i * 1.25, 2), "tip_amount": float(i)}
@@ -81,10 +76,8 @@ async def test_concurrency():
             status_codes = [r.status_code for r in responses]
             assert all(code == 200 for code in status_codes), f"Failed codes under {iso}: {status_codes}"
 
-            # Allow any in-flight replication requests to settle
             await asyncio.sleep(0.5)
 
-            # Verify Node 1 and Node 2 converged to the exact same row state
             n1_trip = (await client.get(f"{NODES['1']}/trips/20")).json()["trip"]
             n2_trip = (await client.get(f"{NODES['2']}/trips/20")).json()["trip"]
             assert n1_trip["fare_amount"] == n2_trip["fare_amount"], (
@@ -97,18 +90,15 @@ async def test_concurrency():
             )
 
 
-async def test_crash_recovery():
-    print("\n=== TEST 3: Node Crash Simulation & Automatic Outbox Recovery ===")
+async def test_fragment_crash_recovery():
+    print("\n=== TEST 3: Fragment Node (Node 2) Crash & Automatic Recovery ===")
     async with httpx.AsyncClient(timeout=5.0) as client:
-        # 1. Stop app_node2 to simulate a node crash
         print("Stopping app_node2 container...")
         subprocess.run(["docker", "compose", "stop", "app_node2"], check=True)
 
-        # 2. Write an update to even trip_id=10 on Node 1 while Node 2 is offline
         r_put = await client.put(f"{NODES['1']}/trips/10", json={"fare_amount": 123.45})
         assert r_put.status_code == 200
-        body = r_put.json()
-        assert body["replicated_immediately"] is False, "Expected immediate replication to fail while Node 2 is down"
+        assert r_put.json()["replicated_immediately"] is False
 
         health_n1 = (await client.get(f"{NODES['1']}/health")).json()
         assert health_n1["pending_replications"] >= 1
@@ -117,12 +107,10 @@ async def test_crash_recovery():
             f"(pending_replications={health_n1['pending_replications']})"
         )
 
-        # 3. Restart app_node2 and wait for automatic background recovery
         print("Restarting app_node2 container...")
         subprocess.run(["docker", "compose", "start", "app_node2"], check=True)
         await wait_for_node("2")
 
-        # Wait up to 10s for Node 1's recovery_worker to drain the PENDING queue
         for _ in range(20):
             h = (await client.get(f"{NODES['1']}/health")).json()
             if h["pending_replications"] == 0:
@@ -132,7 +120,6 @@ async def test_crash_recovery():
         final_health = (await client.get(f"{NODES['1']}/health")).json()
         assert final_health["pending_replications"] == 0, "Pending replications did not drain!"
 
-        # 4. Query Node 2 directly to verify it received the missed update
         r_n2 = await client.get(f"{NODES['2']}/trips/10")
         assert r_n2.status_code == 200
         n2_data = r_n2.json()
@@ -141,13 +128,67 @@ async def test_crash_recovery():
         print("[PASS] Node 2 recovered and synced missed update automatically (fare_amount=123.45)")
 
 
+async def test_central_crash_recovery():
+    print("\n=== TEST 4: Central Node (Node 1) Crash & Dual-Peer Recovery ===")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        print("Stopping app_node1 container...")
+        subprocess.run(["docker", "compose", "stop", "app_node1"], check=True)
+
+        r_route = await client.get(f"{NODES['2']}/trips/11")
+        assert r_route.status_code == 200 and r_route.json()["served_by_node"] == "3"
+        print("[PASS] Peer routing between Node 2 and Node 3 still works while Node 1 is offline")
+
+        r_n2_put = await client.put(f"{NODES['2']}/trips/10", json={"fare_amount": 222.22})
+        assert r_n2_put.status_code == 200 and r_n2_put.json()["replicated_immediately"] is False
+
+        r_n3_put = await client.put(f"{NODES['3']}/trips/11", json={"fare_amount": 333.33})
+        assert r_n3_put.status_code == 200 and r_n3_put.json()["replicated_immediately"] is False
+
+        h2 = (await client.get(f"{NODES['2']}/health")).json()
+        h3 = (await client.get(f"{NODES['3']}/health")).json()
+        assert h2["pending_replications"] >= 1 and h3["pending_replications"] >= 1
+        print(
+            f"[PASS] Writes succeeded on Node 2 (pending={h2['pending_replications']}) "
+            f"and Node 3 (pending={h3['pending_replications']}) while Node 1 was offline"
+        )
+
+        print("Restarting app_node1 container...")
+        subprocess.run(["docker", "compose", "start", "app_node1"], check=True)
+        await wait_for_node("1")
+
+        for _ in range(20):
+            h2 = (await client.get(f"{NODES['2']}/health")).json()
+            h3 = (await client.get(f"{NODES['3']}/health")).json()
+            if h2["pending_replications"] == 0 and h3["pending_replications"] == 0:
+                break
+            await asyncio.sleep(0.5)
+
+        h2_final = (await client.get(f"{NODES['2']}/health")).json()
+        h3_final = (await client.get(f"{NODES['3']}/health")).json()
+        assert h2_final["pending_replications"] == 0 and h3_final["pending_replications"] == 0, (
+            "Node 2 or Node 3 still has pending replications!"
+        )
+
+        r_n1_even = await client.get(f"{NODES['1']}/trips/10")
+        r_n1_odd = await client.get(f"{NODES['1']}/trips/11")
+        assert r_n1_even.status_code == 200 and r_n1_even.json()["served_by_node"] == "1"
+        assert r_n1_odd.status_code == 200 and r_n1_odd.json()["served_by_node"] == "1"
+        assert r_n1_even.json()["trip"]["fare_amount"] == 222.22
+        assert r_n1_odd.json()["trip"]["fare_amount"] == 333.33
+        print(
+            "[PASS] Central Node 1 recovered and synced updates from both peers "
+            "(trip 10=222.22, trip 11=333.33)"
+        )
+
+
 async def main():
     for node_id in ("1", "2", "3"):
         await wait_for_node(node_id)
     await test_transparency()
     await test_concurrency()
-    await test_crash_recovery()
-    print("\nAll distributed database tests passed!")
+    await test_fragment_crash_recovery()
+    await test_central_crash_recovery()
+    print("\nAll 4 distributed database tests passed!")
 
 
 if __name__ == "__main__":
