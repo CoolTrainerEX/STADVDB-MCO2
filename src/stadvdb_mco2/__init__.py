@@ -14,6 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, SQLModel, create_engine, select, text
 
 from stadvdb_mco2.models import ReplicationLog, TaxiTrip
+from fastapi.middleware.cors import CORSMiddleware
 
 NODE_ID = os.getenv("NODE_ID", "1")
 DATABASE_URL = os.getenv(
@@ -29,7 +30,6 @@ DEFAULT_ISOLATION = os.getenv("ISOLATION_LEVEL", "REPEATABLE READ").upper()
 VALID_ISOLATIONS = {"READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"}
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
-
 
 # SCHEMAS
 class TripCreate(BaseModel):
@@ -196,6 +196,17 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title=f"STADVDB MCO2 - Node {NODE_ID}", lifespan=lifespan)
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost",
+    ],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],  
+)
 
 # ENDPOINTS
 @app.get("/health")

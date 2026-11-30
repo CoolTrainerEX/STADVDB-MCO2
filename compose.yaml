@@ -98,6 +98,16 @@ services:
     ports:
       - "8003:8000"
 
+  web_gateway:
+    build: ./frontend
+    container_name: web_gateway
+    ports:
+      - "80:80"
+    depends_on:
+      - app_node1
+      - app_node2
+      - app_node3
+
 volumes:
   pgdata_node1:
   pgdata_node2:
