@@ -217,7 +217,12 @@ def health():
                 select(ReplicationLog).where(ReplicationLog.status == "PENDING")
             ).all()
         )
-    return {"node_id": NODE_ID, "status": "ok", "pending_replications": pending}
+    return {
+        "node_id": NODE_ID,
+        "status": "ok",
+        "pending_replications": pending,
+        "failures_enabled": _SIMULATE_FAILURES,
+    }
 
 
 @app.get("/trips")
@@ -466,9 +471,23 @@ async def delete_trip(
     return {"served_by_node": NODE_ID, "deleted_trip_id": trip_id, "replicated_immediately": synced}
 
 
+# --- simulated failure state (per-node, set via env or endpoint) ---
+# When NODE_SIMULATE_FAILURES="1", the /internal/replicate endpoint returns
+# {"status": "failed_replication"} instead of applying the change.
+# This lets us test recovery without actually stopping containers.
+_SIMULATE_FAILURES = os.getenv("NODE_SIMULATE_FAILURES", "0").lower() in {"1", "true", "yes"}
+
+
 # INTERNAL REPLICA ENDPOINT
 @app.post("/internal/replicate")
 def receive_replication(req: ReplicationPayload):
+    if _SIMULATE_FAILURES:
+        # Return a non-2xx status so the sender's push_log_entry treats it as a
+        # failed replication and leaves the entry PENDING in its outbox.
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "failed_replication", "tx_id": req.tx_id},
+        )
     with Session(engine) as session:
         session.exec(text("SET LOCAL lock_timeout = '3s'"))
         existing = session.exec(
@@ -503,3 +522,46 @@ def receive_replication(req: ReplicationPayload):
             return {"status": "deleted", "tx_id": req.tx_id}
 
     raise HTTPException(status_code=400, detail=f"Unknown operation: {req.operation}")
+
+
+# --- OUTBOX: list pending replication entries for a node ---
+@app.get("/internal/outbox")
+def list_outbox():
+    with Session(engine) as session:
+        entries = (
+            session.exec(
+                select(ReplicationLog)
+                .where(ReplicationLog.status == "PENDING")
+                .order_by(ReplicationLog.log_id)
+            )
+            .all()
+        )
+        return {
+            "node_id": NODE_ID,
+            "pending": [
+                {
+                    "log_id": e.log_id,
+                    "tx_id": e.tx_id,
+                    "target_node": e.target_node,
+                    "operation": e.operation,
+                    "trip_id": e.trip_id,
+                    "payload_json": e.payload_json,
+                    "created_at": e.created_at.isoformat() if e.created_at else None,
+                }
+                for e in entries
+            ],
+        }
+
+
+# --- ADMIN: toggle/set simulated failure on this node ---
+# POST /internal/failover?enable=true   -> enable failure
+# POST /internal/failover?enable=false  -> disable failure
+# POST /internal/failover               -> toggle
+@app.post("/internal/failover")
+def toggle_failure(enable: Optional[bool] = None):
+    global _SIMULATE_FAILURES
+    if enable is None:
+        _SIMULATE_FAILURES = not _SIMULATE_FAILURES
+    else:
+        _SIMULATE_FAILURES = enable
+    return {"node_id": NODE_ID, "failures_enabled": _SIMULATE_FAILURES}

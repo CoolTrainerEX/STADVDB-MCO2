@@ -10,6 +10,7 @@ interface NodeHealth {
   port: string;
   online: boolean;
   pendingReplications: number | null;
+  failuresEnabled: boolean | null;
 }
 
 interface TripPreview {
@@ -71,6 +72,8 @@ export default function App() {
   const [preview, setPreview] = useState<TripPreview | null>(null);
   const [logs, setLogs] = useState<TxResult[]>([]);
   const [snapshots, setSnapshots] = useState<NodeSnapshot[]>([]);
+  const [outbox, setOutbox] = useState<{node: string; entries: any[]} | null>(null);
+  const [outboxNode, setOutboxNode] = useState<string | null>(null);
 
   const checkClusterHealth = useCallback(async () => {
     const results = await Promise.all(
@@ -80,7 +83,7 @@ export default function App() {
             signal: AbortSignal.timeout(2000),
           });
           if (!res.ok) {
-            return { ...meta, online: false, pendingReplications: null };
+            return { ...meta, online: false, pendingReplications: null, failuresEnabled: false };
           }
           const data = await res.json().catch(() => ({}));
           return {
@@ -88,14 +91,36 @@ export default function App() {
             online: true,
             pendingReplications:
               typeof data.pending_replications === "number" ? data.pending_replications : 0,
+            failuresEnabled: typeof data.failures_enabled === "boolean" ? data.failures_enabled : false,
           };
         } catch {
-          return { ...meta, online: false, pendingReplications: null };
+          return { ...meta, online: false, pendingReplications: null, failuresEnabled: false };
         }
       })
     );
     setNodeHealth(results);
   }, []);
+
+  const fetchOutbox = useCallback(async (nodeKey: NodeKey) => {
+    const res = await fetch(`${NODES[nodeKey]}/internal/outbox`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    const data = await res.json().catch(() => ({}));
+    setOutbox({ node: nodeKey, entries: Array.isArray(data.pending) ? data.pending : [] });
+    setOutboxNode(nodeKey);
+  }, []);
+
+  const toggleFailure = useCallback(
+    async (nodeKey: NodeKey, enable: boolean) => {
+      const res = await fetch(`${NODES[nodeKey]}/internal/failover?enable=${enable}`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      await checkClusterHealth();
+      return data;
+    },
+    [checkClusterHealth]
+  );
 
   const inspectTrip = useCallback(async (idToInspect: number) => {
     try {
@@ -125,6 +150,16 @@ export default function App() {
   useEffect(() => {
     void checkClusterHealth();
   }, [checkClusterHealth]);
+
+  // Auto-poll cluster health while a test case is running
+  useEffect(() => {
+    if (!running) return;
+    const interval = setInterval(() => {
+      void checkClusterHealth();
+      if (outboxNode) void fetchOutbox(outboxNode as NodeKey);
+    }, 2000);
+    return () => clearInterval(interval);
+  }, [running, checkClusterHealth, outboxNode, fetchOutbox]);
 
   useEffect(() => {
     if (tripId > 0) {
@@ -272,6 +307,178 @@ export default function App() {
     setRunning(false);
   }
 
+  // ---- Recovery Test Cases (Step-by-step with delays for visibility) ----
+
+  // Case #1: Replication from fragment node → Central fails
+  async function runRecoveryCase1() {
+    setRunning(true);
+    setActiveCase("Case #1: Fragment → Central replication fails (Node 1 rejects replication)");
+
+    const isEven = tripId % 2 === 0;
+    const entryNode = isEven ? "node2" : "node3";
+
+    // Step 1: Enable failure on Central
+    setActiveCase("Case #1: Step 1/3 — Enabling failure on Central (Node 1)...");
+    await toggleFailure("node1", true);
+    await new Promise((r) => setTimeout(r, 800));
+    await checkClusterHealth();
+
+    // Step 2: Write from fragment (replication will fail)
+    setActiveCase("Case #1: Step 2/3 — Writing from fragment node (replication fails)...");
+    const res = await runTx(
+      `T1 — Update ($${Number((Math.random() * 30 + 20).toFixed(2))})`,
+      entryNode as NodeKey,
+      "PUT",
+      { fare_amount: Number((Math.random() * 30 + 20).toFixed(2)) }
+    );
+    setLogs([res]);
+    await new Promise((r) => setTimeout(r, 800));
+    await checkClusterHealth();
+
+    // Step 3: Verify outbox has pending entry
+    setActiveCase("Case #1: Step 3/3 — Checking outbox (pending replication visible)...");
+    await new Promise((r) => setTimeout(r, 500));
+    await checkClusterHealth();
+    // Verify consistency — should be INCONSISTENT since replication failed and outbox is pending
+    await verifyConsistency(600);
+
+    setRunning(false);
+  }
+
+  // Case #2: Central recovers — outbox drains
+  async function runRecoveryCase2() {
+    setRunning(true);
+    setActiveCase("Case #2: Central recovers — outbox drains");
+
+    const isEven = tripId % 2 === 0;
+    const entryNode = isEven ? "node2" : "node3";
+
+    // Step 1: Ensure failure is enabled on Central
+    setActiveCase("Case #2: Step 1/4 — Ensuring failure enabled on Central...");
+    await toggleFailure("node1", true);
+    await new Promise((r) => setTimeout(r, 500));
+    await checkClusterHealth();
+
+    // Step 2: Write from fragment to create pending replication
+    setActiveCase("Case #2: Step 2/4 — Writing from fragment (pending lands in outbox)...");
+    await runTx(
+      `T1 — Update ($${Number((Math.random() * 30 + 20).toFixed(2))})`,
+      entryNode as NodeKey,
+      "PUT",
+      { fare_amount: Number((Math.random() * 30 + 20).toFixed(2)) }
+    );
+    await new Promise((r) => setTimeout(r, 800));
+    await checkClusterHealth();
+
+    // Step 3: Disable failure (Central recovers)
+    setActiveCase("Case #2: Step 3/4 — Central recovers (failure disabled)...");
+    await toggleFailure("node1", false);
+    await new Promise((r) => setTimeout(r, 500));
+    await checkClusterHealth();
+
+    // Step 4: Watch recovery worker drain the outbox
+    setActiveCase("Case #2: Step 4/4 — Recovery worker draining outbox...");
+    let drained = false;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 600));
+      await checkClusterHealth();
+      const h = nodeHealth.find((n) => n.key === entryNode);
+      if ((h?.pendingReplications ?? 1) === 0) {
+        drained = true;
+        break;
+      }
+    }
+
+    setActiveCase(drained ? "Case #2: ✓ Recovery complete — outbox empty" : "Case #2: ⚠ Recovery timeout — outbox still pending");
+    await verifyConsistency(600);
+    setRunning(false);
+  }
+
+  // Case #3: Replication from Central → fragment fails
+  async function runRecoveryCase3() {
+    setRunning(true);
+    setActiveCase("Case #3: Central → Fragment replication fails (fragment rejects replication)");
+
+    const isEven = tripId % 2 === 0;
+    const fragmentKey = isEven ? "node2" : "node3";
+
+    // Step 1: Enable failure on fragment
+    setActiveCase("Case #3: Step 1/3 — Enabling failure on fragment node...");
+    await toggleFailure(fragmentKey as NodeKey, true);
+    await new Promise((r) => setTimeout(r, 800));
+    await checkClusterHealth();
+
+    // Step 2: Write from Central (replication to fragment fails)
+    setActiveCase("Case #3: Step 2/3 — Writing from Central (replication fails)...");
+    const res = await runTx(
+      `T1 — Update ($${Number((Math.random() * 30 + 20).toFixed(2))})`,
+      "node1",
+      "PUT",
+      { fare_amount: Number((Math.random() * 30 + 20).toFixed(2)) }
+    );
+    setLogs([res]);
+    await new Promise((r) => setTimeout(r, 800));
+    await checkClusterHealth();
+
+    // Step 3: Verify Central's outbox has pending
+    setActiveCase("Case #3: Step 3/3 — Checking Central's outbox (pending replication)...");
+    await new Promise((r) => setTimeout(r, 500));
+    await checkClusterHealth();
+    // Verify consistency — should be INCONSISTENT since replication failed and outbox is pending
+    await verifyConsistency(600);
+
+    setRunning(false);
+  }
+
+  // Case #4: Fragment recovers — Central's outbox drains
+  async function runRecoveryCase4() {
+    setRunning(true);
+    setActiveCase("Case #4: Fragment recovers — Central's outbox drains");
+
+    const isEven = tripId % 2 === 0;
+    const fragmentKey = isEven ? "node2" : "node3";
+
+    // Step 1: Enable failure on fragment
+    setActiveCase("Case #4: Step 1/4 — Ensuring failure enabled on fragment...");
+    await toggleFailure(fragmentKey as NodeKey, true);
+    await new Promise((r) => setTimeout(r, 500));
+    await checkClusterHealth();
+
+    // Step 2: Write from Central to create pending replication
+    setActiveCase("Case #4: Step 2/4 — Writing from Central (pending lands in outbox)...");
+    await runTx(
+      `T1 — Update ($${Number((Math.random() * 30 + 20).toFixed(2))})`,
+      "node1",
+      "PUT",
+      { fare_amount: Number((Math.random() * 30 + 20).toFixed(2)) }
+    );
+    await new Promise((r) => setTimeout(r, 800));
+    await checkClusterHealth();
+
+    // Step 3: Disable failure (fragment recovers)
+    setActiveCase("Case #4: Step 3/4 — Fragment recovers (failure disabled)...");
+    await toggleFailure(fragmentKey as NodeKey, false);
+    await new Promise((r) => setTimeout(r, 500));
+    await checkClusterHealth();
+
+    // Step 4: Watch Central's recovery worker drain its outbox
+    setActiveCase("Case #4: Step 4/4 — Central's recovery worker draining outbox to fragment...");
+    let drained = false;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 600));
+      await checkClusterHealth();
+      const h = nodeHealth.find((n) => n.key === "node1");
+      if ((h?.pendingReplications ?? 1) === 0) {
+        drained = true;
+        break;
+      }
+    }
+
+    setActiveCase(drained ? "Case #4: ✓ Recovery complete — outbox empty" : "Case #4: ⚠ Recovery timeout — outbox still pending");
+    await verifyConsistency(600);
+    setRunning(false);
+  }
+
   const isEvenTrip = tripId % 2 === 0;
   const isConsistent =
     snapshots.length === 3 &&
@@ -294,9 +501,6 @@ export default function App() {
             Central + Horizontal Fragmentation • Pessimistic Row Locking • Transactional Outbox Recovery
           </p>
         </div>
-        <button className="btn btn-ghost" onClick={() => void checkClusterHealth()}>
-          ↻ Refresh Cluster Health
-        </button>
       </header>
 
       {/* Cluster Topology */}
@@ -321,13 +525,22 @@ export default function App() {
             >
               <div className="node-card-top">
                 <span className="node-title">{node.label}</span>
-                <span
-                  className={`status-pill ${
-                    node.online ? "status-online" : "status-offline"
-                  }`}
-                >
-                  {node.online ? "Online" : "Offline"}
-                </span>
+                {node.failuresEnabled ? (
+                  <span
+                    className={`status-pill ${"status-offline"}`}
+                    style={{ background: "#ef4444", color: "#ffffff", borderColor: "#ef4444" }}
+                  >
+                    FAILURE
+                  </span>
+                ) : (
+                  <span
+                    className={`status-pill ${
+                      node.online ? "status-online" : "status-offline"
+                    }`}
+                  >
+                    {node.online ? "Online" : "Offline"}
+                  </span>
+                )}
               </div>
               <div className="node-meta">
                 <span>{node.role}</span>
@@ -335,12 +548,22 @@ export default function App() {
               </div>
               <div className="node-meta">
                 <span>Outbox Queue:</span>
-                <span className="mono">
+                <span className="mono" style={{ color: node.pendingReplications !== null && node.pendingReplications > 0 ? "#fca5a5" : "inherit" }}>
                   {node.pendingReplications !== null
                     ? `${node.pendingReplications} pending`
                     : "—"}
                 </span>
               </div>
+              {node.online && (
+                <div className="node-meta" style={{ marginTop: "0.4rem" }}>
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={() => void fetchOutbox(node.key)}
+                  >
+                    View Outbox
+                  </button>
+                </div>
+              )}
               {holdsFragment && (
                 <span className="owner-tag">★ Holds Replica for Trip #{tripId}</span>
               )}
@@ -348,6 +571,62 @@ export default function App() {
           );
         })}
       </div>
+
+      {/* Outbox Panel — shown when viewing a node's outbox */}
+      {outbox && outboxNode && (
+        <>
+          <div className="section-label" style={{ marginTop: "1.8rem" }}>
+            <span>
+              Outbox — {outboxNode.toUpperCase()} ({outbox.entries.length} pending)
+            </span>
+            <button
+              className="btn btn-ghost"
+              onClick={() => {
+                setOutbox(null);
+                setOutboxNode(null);
+              }}
+            >
+              ✕ Close
+            </button>
+          </div>
+          <div className="panel-card" style={{ padding: 0, overflow: "hidden" }}>
+            {outbox.entries.length === 0 ? (
+              <div className="empty-state">No pending replication entries.</div>
+            ) : (
+              <div className="table-wrapper" style={{ border: "none", borderRadius: 0 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Log ID</th>
+                      <th>Target Node</th>
+                      <th>Operation</th>
+                      <th>Trip ID</th>
+                      <th>Created At (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {outbox.entries.map((e: any) => (
+                      <tr key={e.log_id}>
+                        <td className="mono">{e.log_id}</td>
+                        <td className="mono">{e.target_node}</td>
+                        <td>
+                          <span className={`op-badge op-${e.operation === "DELETE" ? "DELETE" : "PUT"}`}>
+                            {e.operation}
+                          </span>
+                        </td>
+                        <td className="mono">{e.trip_id}</td>
+                        <td className="mono" style={{ fontSize: "0.8rem" }}>
+                          {e.created_at}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </>
+      )}
 
       {/* Dispatch Controls & Live Trip Inspector */}
       <div className="section-label">
@@ -521,6 +800,80 @@ export default function App() {
           <div className="btn-group">
             <button className="btn btn-primary" disabled={running} onClick={() => void runCase3()}>
               {running ? "Running..." : "▶ Run Case #3"}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Recovery & Failure Simulation Cases */}
+      <div className="section-label" style={{ marginTop: "1.8rem" }}>
+        <span>Failure Simulation & Recovery Test Scenarios</span>
+      </div>
+      <div className="cases-grid">
+        <div className="case-card">
+          <div>
+            <div className="case-header">
+              <span className="case-number">Case #1 • Failure</span>
+            </div>
+            <h3 className="case-title">Fragment → Central Replication Fails</h3>
+            <p className="case-desc">
+              Enables failure on Central, then writes from fragment node. Replication fails.
+            </p>
+          </div>
+          <div className="btn-group">
+            <button className="btn btn-primary" disabled={running} onClick={() => void runRecoveryCase1()}>
+              {running ? "Running..." : "▶ Run Case #1 (Fail → Central)"}
+            </button>
+          </div>
+        </div>
+
+        <div className="case-card">
+          <div>
+            <div className="case-header">
+              <span className="case-number">Case #2 • Recovery</span>
+            </div>
+            <h3 className="case-title">Central Recovers — Outbox Drains</h3>
+            <p className="case-desc">
+              Leaves failure on, generates pending, then disables failure. Outbox drains.
+            </p>
+          </div>
+          <div className="btn-group">
+            <button className="btn btn-primary" disabled={running} onClick={() => void runRecoveryCase2()}>
+              {running ? "Running..." : "▶ Run Case #2 (Central Recovers)"}
+            </button>
+          </div>
+        </div>
+
+        <div className="case-card">
+          <div>
+            <div className="case-header">
+              <span className="case-number">Case #3 • Failure</span>
+            </div>
+            <h3 className="case-title">Central → Fragment Replication Fails</h3>
+            <p className="case-desc">
+              Enables failure on fragment, then writes from Central. Replication fails.
+            </p>
+          </div>
+          <div className="btn-group">
+            <button className="btn btn-primary" disabled={running} onClick={() => void runRecoveryCase3()}>
+              {running ? "Running..." : "▶ Run Case #3 (Fail → Fragment)"}
+            </button>
+          </div>
+        </div>
+
+        <div className="case-card">
+          <div>
+            <div className="case-header">
+              <span className="case-number">Case #4 • Recovery</span>
+            </div>
+            <h3 className="case-title">Fragment Recovers — Outbox Drains</h3>
+            <p className="case-desc">
+              Leaves failure on, generates pending, then disables failure. Central's outbox drains.
+            </p>
+          </div>
+          <div className="btn-group">
+            <button className="btn btn-primary" disabled={running} onClick={() => void runRecoveryCase4()}>
+              {running ? "Running..." : "▶ Run Case #4 (Fragment Recovers)"}
             </button>
           </div>
         </div>
