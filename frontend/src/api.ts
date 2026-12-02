@@ -60,13 +60,10 @@ export interface FieldDef {
 }
 
 export const FIELD_DEFS: FieldDef[] = [
-  { key: "PULocationID", label: "Pickup Zone ID", type: "int" },
-  { key: "DOLocationID", label: "Dropoff Zone ID", type: "int" },
   { key: "passenger_count", label: "Passengers", type: "int" },
   { key: "trip_distance", label: "Distance (mi)", type: "float" },
   { key: "fare_amount", label: "Fare ($)", type: "float" },
-  { key: "tip_amount", label: "Tip ($)", type: "float" },
-  { key: "total_amount", label: "Total ($)", type: "float" },
+  { key: "tip", label: "Tip ($)", type: "float" },
 ];
 
 export interface TxSpec {
@@ -97,6 +94,28 @@ export interface TxRecord {
   batchId: string | null;
   label: string;
   response: unknown;
+}
+
+export interface TripData {
+  trip_id?: number;
+  passenger_count?: number | null;
+  trip_distance?: number | null;
+  fare_amount?: number | null;
+  tip?: number | null;
+  updated_at?: string | null;
+}
+
+export interface NodeTripSnapshot {
+  node: NodeKey;
+  status: number;
+  servedBy: string;
+  trip: TripData | null;
+}
+
+export interface TripConsistencyCheck {
+  tripId: number;
+  consistent: boolean;
+  snapshots: NodeTripSnapshot[];
 }
 
 export function emptySpec(op: Op = "READ"): TxSpec {
@@ -348,4 +367,49 @@ export async function fetchAllHealth(): Promise<NodeHealth[]> {
       }
     })
   );
+}
+
+export async function fetchTripSnapshots(tripId: number): Promise<TripConsistencyCheck> {
+  const keys: NodeKey[] = ["node1", "node2", "node3"];
+  const snapshots = await Promise.all(
+    keys.map(async (node): Promise<NodeTripSnapshot> => {
+      try {
+        const res = await fetch(`${NODES[node]}/trips/${tripId}`, {
+          signal: AbortSignal.timeout(3000),
+        });
+        const data = await res.json().catch(() => ({}));
+        const trip = res.ok ? ((data.trip ?? data) as TripData) : null;
+        return {
+          node,
+          status: res.status,
+          servedBy: data?.served_by_node ? `NODE${data.served_by_node}` : "—",
+          trip,
+        };
+      } catch {
+        return {
+          node,
+          status: 0,
+          servedBy: "OFFLINE",
+          trip: null,
+        };
+      }
+    })
+  );
+
+  const first = snapshots[0];
+  const consistent =
+    snapshots.length === 3 &&
+    snapshots.every((s) => {
+      if (s.status <= 0 || s.status !== first.status) return false;
+      if (s.status === 404) return true;
+      return (
+        s.trip?.passenger_count === first.trip?.passenger_count &&
+        s.trip?.trip_distance === first.trip?.trip_distance &&
+        s.trip?.fare_amount === first.trip?.fare_amount &&
+        s.trip?.tip === first.trip?.tip &&
+        s.trip?.updated_at === first.trip?.updated_at
+      );
+    });
+
+  return { tripId, consistent, snapshots };
 }

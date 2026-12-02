@@ -44,11 +44,10 @@ async def ensure_trip_exists(
     if r.status_code == 404:
         payload = {
             "trip_id": trip_id,
-            "VendorID": 2,
             "passenger_count": 1,
             "trip_distance": 3.5,
             "fare_amount": fare,
-            "total_amount": round(fare + 2.5, 2),
+            "tip": 2.5,
         }
         ins = await client.post(f"{NODES['1']}/trips", json=payload)
         assert ins.status_code == 201, f"Failed to seed trip {trip_id}: {ins.text}"
@@ -268,7 +267,7 @@ async def run_failure_recovery_suite(client: httpx.AsyncClient) -> list[dict]:
 
         r_ins_f1 = await client.post(
             f"{NODES['2']}/trips",
-            json={"trip_id": even_insert_id, "fare_amount": 44.00, "total_amount": 46.50},
+            json={"trip_id": even_insert_id, "fare_amount": 44.00, "tip": 2.50},
         )
         updated_fare_f1 = round(60.0 + run_idx, 2)
         r_upd_f1 = await client.put(
@@ -325,7 +324,7 @@ async def run_failure_recovery_suite(client: httpx.AsyncClient) -> list[dict]:
 
         r_ins_f3 = await client.post(
             f"{NODES['1']}/trips",
-            json={"trip_id": odd_insert_id, "fare_amount": 55.00, "total_amount": 57.50},
+            json={"trip_id": odd_insert_id, "fare_amount": 55.00, "tip": 2.50},
         )
         updated_fare_f3 = round(80.0 + run_idx, 2)
         r_upd_f3 = await client.put(

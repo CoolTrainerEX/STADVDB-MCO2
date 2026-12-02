@@ -34,51 +34,17 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 # SCHEMAS
 class TripCreate(BaseModel):
     trip_id: Optional[int] = None
-    VendorID: Optional[int] = 2
-    lpep_pickup_datetime: Optional[datetime] = None
-    lpep_dropoff_datetime: Optional[datetime] = None
-    store_and_fwd_flag: Optional[str] = "N"
-    RatecodeID: Optional[int] = 1
-    PULocationID: Optional[int] = None
-    DOLocationID: Optional[int] = None
     passenger_count: Optional[int] = 1
     trip_distance: Optional[float] = 0.0
     fare_amount: Optional[float] = 0.0
-    extra: Optional[float] = 0.0
-    mta_tax: Optional[float] = 0.5
-    tip_amount: Optional[float] = 0.0
-    tolls_amount: Optional[float] = 0.0
-    ehail_fee: Optional[float] = None
-    improvement_surcharge: Optional[float] = 1.0
-    total_amount: Optional[float] = 0.0
-    payment_type: Optional[int] = 1
-    trip_type: Optional[int] = 1
-    congestion_surcharge: Optional[float] = 0.0
-    cbd_congestion_fee: Optional[float] = 0.0
+    tip: Optional[float] = 0.0
 
 
 class TripUpdate(BaseModel):
-    VendorID: Optional[int] = None
-    lpep_pickup_datetime: Optional[datetime] = None
-    lpep_dropoff_datetime: Optional[datetime] = None
-    store_and_fwd_flag: Optional[str] = None
-    RatecodeID: Optional[int] = None
-    PULocationID: Optional[int] = None
-    DOLocationID: Optional[int] = None
     passenger_count: Optional[int] = None
     trip_distance: Optional[float] = None
     fare_amount: Optional[float] = None
-    extra: Optional[float] = None
-    mta_tax: Optional[float] = None
-    tip_amount: Optional[float] = None
-    tolls_amount: Optional[float] = None
-    ehail_fee: Optional[float] = None
-    improvement_surcharge: Optional[float] = None
-    total_amount: Optional[float] = None
-    payment_type: Optional[int] = None
-    trip_type: Optional[int] = None
-    congestion_surcharge: Optional[float] = None
-    cbd_congestion_fee: Optional[float] = None
+    tip: Optional[float] = None
 
 
 class ReplicationPayload(BaseModel):
@@ -122,9 +88,8 @@ def parse_dt_field(val) -> Optional[datetime]:
 
 def hydrate_trip(data: dict) -> TaxiTrip:
     cleaned = dict(data)
-    for dt_col in ("lpep_pickup_datetime", "lpep_dropoff_datetime", "updated_at"):
-        if dt_col in cleaned and cleaned[dt_col] is not None:
-            cleaned[dt_col] = parse_dt_field(cleaned[dt_col])
+    if "updated_at" in cleaned and cleaned["updated_at"] is not None:
+        cleaned["updated_at"] = parse_dt_field(cleaned["updated_at"])
     return TaxiTrip(**cleaned)
 
 

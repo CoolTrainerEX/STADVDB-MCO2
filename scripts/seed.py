@@ -39,49 +39,13 @@ def parse_float(val: str | None) -> float | None:
         return None
     return float(val.strip())
 
-
-def parse_str(val: str | None) -> str | None:
-    if val is None or val.strip() == "":
-        return None
-    return val.strip()
-
-
-def parse_dt(val: str | None) -> datetime | None:
-    if val is None or val.strip() == "":
-        return None
-    s = val.strip()
-    for fmt in ("%m/%d/%Y %H:%M", "%m/%d/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
-
-
 def make_trip(trip_id: int, row: dict[str, str], now: datetime) -> TaxiTrip:
     return TaxiTrip(
         trip_id=trip_id,
-        VendorID=parse_int(row.get("VendorID")),
-        lpep_pickup_datetime=parse_dt(row.get("lpep_pickup_datetime")),
-        lpep_dropoff_datetime=parse_dt(row.get("lpep_dropoff_datetime")),
-        store_and_fwd_flag=parse_str(row.get("store_and_fwd_flag")),
-        RatecodeID=parse_int(row.get("RatecodeID")),
-        PULocationID=parse_int(row.get("PULocationID")),
-        DOLocationID=parse_int(row.get("DOLocationID")),
         passenger_count=parse_int(row.get("passenger_count")),
         trip_distance=parse_float(row.get("trip_distance")),
         fare_amount=parse_float(row.get("fare_amount")),
-        extra=parse_float(row.get("extra")),
-        mta_tax=parse_float(row.get("mta_tax")),
-        tip_amount=parse_float(row.get("tip_amount")),
-        tolls_amount=parse_float(row.get("tolls_amount")),
-        ehail_fee=parse_float(row.get("ehail_fee")),
-        improvement_surcharge=parse_float(row.get("improvement_surcharge")),
-        total_amount=parse_float(row.get("total_amount")),
-        payment_type=parse_int(row.get("payment_type")),
-        trip_type=parse_int(row.get("trip_type")),
-        congestion_surcharge=parse_float(row.get("congestion_surcharge")),
-        cbd_congestion_fee=parse_float(row.get("cbd_congestion_fee")),
+        tip=parse_float(row.get("tip_amount")),
         updated_at=now,
     )
 

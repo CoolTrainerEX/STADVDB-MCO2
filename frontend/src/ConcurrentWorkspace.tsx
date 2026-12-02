@@ -1,12 +1,15 @@
 import { useState } from "react";
 import {
   type IsolationLevel,
+  type TripConsistencyCheck,
+  type TripData,
   type TxRecord,
   type TxSpec,
   type TxStatus,
   describeSpec,
   emptySpec,
   executeTx,
+  fetchTripSnapshots,
   newId,
   resolveNode,
   validateSpec,
@@ -33,6 +36,11 @@ interface BatchSummary {
   failed: number;
 }
 
+interface BatchRow {
+  txLabel: string;
+  record: TxRecord;
+}
+
 interface Props {
   isolation: IsolationLevel;
   onTxUpdate: (rec: TxRecord) => void;
@@ -56,12 +64,41 @@ function summarize(batchId: string, recs: TxRecord[]): BatchSummary {
   };
 }
 
+function extractTrip(response: unknown): TripData | null {
+  if (!response || typeof response !== "object") return null;
+  const r = response as { trip?: TripData };
+  return r.trip ?? null;
+}
+
+function formatTripInline(trip: TripData | null): string {
+  if (!trip) return "—";
+  const parts: string[] = [];
+  if (trip.fare_amount !== undefined && trip.fare_amount !== null) {
+    parts.push(`fare=$${trip.fare_amount.toFixed(2)}`);
+  }
+  if (trip.tip !== undefined && trip.tip !== null) {
+    parts.push(`tip=$${trip.tip.toFixed(2)}`);
+  }
+  if (trip.trip_distance !== undefined && trip.trip_distance !== null) {
+    parts.push(`dist=${trip.trip_distance} mi`);
+  }
+  if (trip.passenger_count !== undefined && trip.passenger_count !== null) {
+    parts.push(`pax=${trip.passenger_count}`);
+  }
+  return parts.length > 0 ? parts.join(", ") : "—";
+}
+
 export default function ConcurrentWorkspace({ isolation, onTxUpdate, onSelect }: Props) {
   const [spec, setSpec] = useState<TxSpec>(emptySpec("UPDATE"));
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const [batch, setBatch] = useState<BatchSummary | null>(null);
+  const [batchRows, setBatchRows] = useState<BatchRow[]>([]);
+  const [resultTab, setResultTab] = useState<"per-tx" | "final-state">("per-tx");
+  const [consistencyChecks, setConsistencyChecks] = useState<TripConsistencyCheck[]>([]);
+  const [checkingNodes, setCheckingNodes] = useState(false);
 
   const patchItem = (qid: string, patch: Partial<QueueItem>) =>
     setQueue((q) => q.map((it) => (it.qid === qid ? { ...it, ...patch } : it)));
@@ -96,7 +133,17 @@ export default function ConcurrentWorkspace({ isolation, onTxUpdate, onSelect }:
     setQueue((q) => q.filter((it) => it.qid !== qid));
   }
 
-  // Starts a single transaction; returns its promise (does not await here so batches start together).
+  async function verifyBatchTrips(tripIds: number[], delayMs = 500) {
+    if (tripIds.length === 0) return;
+    setCheckingNodes(true);
+    if (delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    const checks = await Promise.all(tripIds.map((id) => fetchTripSnapshots(id)));
+    setConsistencyChecks(checks);
+    setCheckingNodes(false);
+  }
+
   function launch(item: QueueItem, batchId: string | null): Promise<TxRecord> {
     return executeTx(item.spec, isolation, {
       source: "concurrent",
@@ -113,17 +160,37 @@ export default function ConcurrentWorkspace({ isolation, onTxUpdate, onSelect }:
   }
 
   async function runSelectedConcurrently() {
-    const items = queue.filter((it) => it.selected && it.status !== "RUNNING");
-    if (items.length === 0) return;
+    const indexed = queue
+      .map((it, idx) => ({ it, txLabel: `T${idx + 1}` }))
+      .filter(({ it }) => it.selected && it.status !== "RUNNING");
+    if (indexed.length === 0) return;
+
     const batchId = newId("BATCH");
     setBatch(null);
-    // All requests are dispatched in the same tick and awaited together: real concurrent HTTP requests.
-    const recs = await Promise.all(items.map((it) => launch(it, batchId)));
+    setBatchRows([]);
+    setConsistencyChecks([]);
+
+    const recs = await Promise.all(indexed.map(({ it }) => launch(it, batchId)));
     setBatch(summarize(batchId, recs));
+    setBatchRows(indexed.map(({ txLabel }, i) => ({ txLabel, record: recs[i] })));
+
+    const touchedTripIds = Array.from(
+      new Set(recs.map((r) => r.tripId).filter((id): id is number => id !== null))
+    );
+    if (touchedTripIds.length > 0) {
+      void verifyBatchTrips(touchedTripIds, 500);
+    }
   }
 
   const selectedCount = queue.filter((it) => it.selected && it.status !== "RUNNING").length;
   const anyRunning = queue.some((it) => it.status === "RUNNING");
+  const batchTripIds = Array.from(
+    new Set(
+      batchRows
+        .map((row) => row.record.tripId)
+        .filter((id): id is number => id !== null)
+    )
+  );
 
   return (
     <section className="dash-section">
@@ -251,23 +318,197 @@ export default function ConcurrentWorkspace({ isolation, onTxUpdate, onSelect }:
               <span className="spinner" /> Transactions are executing on the backend...
             </div>
           )}
+        </div>
+      </div>
 
-          {batch && (
-            <div className="batch-summary">
-              <strong>Last concurrent batch</strong> <span className="mono muted">{batch.batchId}</span>
-              <div>
-                {batch.count} transactions dispatched together • start-time spread{" "}
-                <span className="mono">{batch.startSpreadMs} ms</span> • wall-clock total{" "}
+      {/* Immediate Post-Run Results Panel (Per-Transaction & 3-Node Final State) */}
+      {batch && (
+        <div className="panel-card batch-results-card">
+          <div className="batch-results-head">
+            <div>
+              <h3 className="card-title" style={{ marginBottom: "0.2rem" }}>
+                Concurrent Batch Results <span className="mono muted">{batch.batchId}</span>
+              </h3>
+              <div className="hint" style={{ margin: 0 }}>
+                {batch.count} dispatched together • start spread{" "}
+                <span className="mono">{batch.startSpreadMs} ms</span> • total{" "}
                 <span className="mono">{batch.totalMs} ms</span> •{" "}
-                {batch.overlapped ? "executions overlapped in time" : "executions did not overlap"}
+                {batch.overlapped ? "overlapped in time" : "did not overlap"} •{" "}
+                <strong>
+                  COMMITTED {batch.committed} • ABORTED {batch.aborted} • FAILED {batch.failed}
+                </strong>
               </div>
-              <div>
-                COMMITTED {batch.committed} • ABORTED {batch.aborted} • FAILED {batch.failed}
-              </div>
+            </div>
+
+            <div className="result-tabs">
+              <button
+                type="button"
+                className={`result-tab ${resultTab === "per-tx" ? "active" : ""}`}
+                onClick={() => setResultTab("per-tx")}
+              >
+                Per-Transaction ({batchRows.length})
+              </button>
+              <button
+                type="button"
+                className={`result-tab ${resultTab === "final-state" ? "active" : ""}`}
+                onClick={() => setResultTab("final-state")}
+              >
+                3-Node Final State ({batchTripIds.length})
+              </button>
+              {resultTab === "final-state" && batchTripIds.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={checkingNodes}
+                  onClick={() => void verifyBatchTrips(batchTripIds, 0)}
+                >
+                  {checkingNodes ? "Checking..." : "↻ Re-verify"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {resultTab === "per-tx" ? (
+            <div className="table-wrapper">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Tx</th>
+                    <th>Op</th>
+                    <th>Trip</th>
+                    <th>Entry → Served</th>
+                    <th>Status</th>
+                    <th>Latency</th>
+                    <th>Returned State / Message</th>
+                    <th>Replication</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {batchRows.map(({ txLabel, record }) => {
+                    const trip = extractTrip(record.response);
+                    return (
+                      <tr key={record.id}>
+                        <td className="mono" style={{ fontWeight: 700 }}>{txLabel}</td>
+                        <td>
+                          <span className={`op-badge op-${record.op === "READ" ? "GET" : record.op === "DELETE" ? "DELETE" : "PUT"}`}>
+                            {record.op}
+                          </span>
+                        </td>
+                        <td className="mono">{record.tripId ?? "—"}</td>
+                        <td className="mono">
+                          {record.entryNode.toUpperCase()} → {record.servedBy ? record.servedBy.toUpperCase() : "—"}
+                        </td>
+                        <td>
+                          <StatusBadge status={record.status} />{" "}
+                          <span className="mono muted">{record.httpStatus ?? "ERR"}</span>
+                        </td>
+                        <td className="mono">{record.durationMs ?? "—"} ms</td>
+                        <td className="mono" style={{ fontSize: "0.78rem" }}>
+                          {record.status === "COMMITTED"
+                            ? record.op === "DELETE"
+                              ? `Deleted trip #${record.tripId}`
+                              : formatTripInline(trip)
+                            : record.message}
+                        </td>
+                        <td className="mono" style={{ fontSize: "0.78rem" }}>
+                          {record.replicateTo
+                            ? `→ ${record.replicateTo.toUpperCase()} (${
+                                record.replicatedImmediately ? "synced" : "pending"
+                              })`
+                            : "—"}
+                        </td>
+                        <td>
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => onSelect(record.id)}
+                          >
+                            Details
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="final-state-wrap">
+              {checkingNodes && consistencyChecks.length === 0 ? (
+                <div className="msg msg-info">
+                  <span className="spinner" /> Querying Node 1, Node 2, and Node 3...
+                </div>
+              ) : consistencyChecks.length === 0 ? (
+                <div className="empty-state">No trip IDs available to verify.</div>
+              ) : (
+                consistencyChecks.map((check) => (
+                  <div key={check.tripId} className="consistency-block">
+                    <div className={`consistency-banner ${check.consistent ? "banner-ok" : "banner-warn"}`}>
+                      <span>
+                        {check.consistent
+                          ? `✓ CONSISTENT — All 3 nodes agree on Trip #${check.tripId} (HTTP ${check.snapshots[0].status})`
+                          : `⚠ INCONSISTENT OR NODE OFFLINE — Nodes do not match yet on Trip #${check.tripId}`}
+                      </span>
+                    </div>
+                    <div className="table-wrapper">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Queried Node</th>
+                            <th>Served By</th>
+                            <th>HTTP</th>
+                            <th>Passengers</th>
+                            <th>Distance (mi)</th>
+                            <th>Fare ($)</th>
+                            <th>Tip ($)</th>
+                            <th>Updated At (UTC)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {check.snapshots.map((s) => (
+                            <tr key={s.node}>
+                              <td className="mono" style={{ fontWeight: 700 }}>
+                                {s.node.toUpperCase()}
+                              </td>
+                              <td className="mono">{s.servedBy}</td>
+                              <td className="mono">
+                                <span
+                                  className={`status-pill ${
+                                    s.status >= 200 && s.status < 300 ? "status-online" : "status-offline"
+                                  }`}
+                                >
+                                  {s.status || "OFFLINE"}
+                                </span>
+                              </td>
+                              <td className="mono">{s.trip?.passenger_count ?? "—"}</td>
+                              <td className="mono">{s.trip?.trip_distance ?? "—"}</td>
+                              <td className="mono fare-highlight">
+                                {s.trip?.fare_amount !== null && s.trip?.fare_amount !== undefined
+                                  ? `$${s.trip.fare_amount.toFixed(2)}`
+                                  : s.status === 404
+                                  ? "Deleted / 404"
+                                  : "—"}
+                              </td>
+                              <td className="mono">
+                                {s.trip?.tip !== null && s.trip?.tip !== undefined
+                                  ? `$${s.trip.tip.toFixed(2)}`
+                                  : "—"}
+                              </td>
+                              <td className="mono" style={{ fontSize: "0.78rem" }}>
+                                {s.trip?.updated_at ?? "—"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           )}
         </div>
-      </div>
+      )}
     </section>
   );
 }
