@@ -61,6 +61,8 @@ services:
     depends_on:
       db_node1:
         condition: service_healthy
+      seed:
+        condition: service_completed_successfully
     environment:
       NODE_ID: "1"
       LOCAL_DB_URL: "postgresql+psycopg://ddb_user:ddb_password@db_node1:5432/taxi_node1"
@@ -69,12 +71,24 @@ services:
       NODE3_URL: "http://app_node3:8000"
     ports:
       - "8001:8000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/app/.venv/bin/python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
 
   app_node2:
     build: .
     depends_on:
       db_node2:
         condition: service_healthy
+      seed:
+        condition: service_completed_successfully
     environment:
       NODE_ID: "2"
       LOCAL_DB_URL: "postgresql+psycopg://ddb_user:ddb_password@db_node2:5432/taxi_node2"
@@ -83,12 +97,24 @@ services:
       NODE3_URL: "http://app_node3:8000"
     ports:
       - "8002:8000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/app/.venv/bin/python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
 
   app_node3:
     build: .
     depends_on:
       db_node3:
         condition: service_healthy
+      seed:
+        condition: service_completed_successfully
     environment:
       NODE_ID: "3"
       LOCAL_DB_URL: "postgresql+psycopg://ddb_user:ddb_password@db_node3:5432/taxi_node3"
@@ -97,6 +123,33 @@ services:
       NODE3_URL: "http://app_node3:8000"
     ports:
       - "8003:8000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/app/.venv/bin/python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  # One-shot: seeds the 3 nodes only if Node 1 is empty (safe to re-run).
+  seed:
+    build: .
+    depends_on:
+      db_node1:
+        condition: service_healthy
+      db_node2:
+        condition: service_healthy
+      db_node3:
+        condition: service_healthy
+    environment:
+      SEED_NODE1_URL: "postgresql+psycopg://ddb_user:ddb_password@db_node1:5432/taxi_node1"
+      SEED_NODE2_URL: "postgresql+psycopg://ddb_user:ddb_password@db_node2:5432/taxi_node2"
+      SEED_NODE3_URL: "postgresql+psycopg://ddb_user:ddb_password@db_node3:5432/taxi_node3"
+    command: ["/app/.venv/bin/python", "scripts/seed.py", "--if-empty"]
+    restart: "no"
 
   web_gateway:
     build: ./frontend
@@ -104,9 +157,15 @@ services:
     ports:
       - "80:80"
     depends_on:
-      - app_node1
-      - app_node2
-      - app_node3
+      seed:
+        condition: service_completed_successfully
+      app_node1:
+        condition: service_healthy
+      app_node2:
+        condition: service_healthy
+      app_node3:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata_node1:

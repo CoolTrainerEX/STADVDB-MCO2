@@ -1,4 +1,5 @@
 import csv
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,9 +13,18 @@ CSV_PATH = Path("data/green_taxi_data.csv")
 MAX_ROWS = 10000  
 
 NODE_URLS = {
-    "node1": "postgresql+psycopg://ddb_user:ddb_password@localhost:5436/taxi_node1",
-    "node2": "postgresql+psycopg://ddb_user:ddb_password@localhost:5434/taxi_node2",
-    "node3": "postgresql+psycopg://ddb_user:ddb_password@localhost:5435/taxi_node3",
+    "node1": os.getenv(
+        "SEED_NODE1_URL",
+        "postgresql+psycopg://ddb_user:ddb_password@localhost:5436/taxi_node1",
+    ),
+    "node2": os.getenv(
+        "SEED_NODE2_URL",
+        "postgresql+psycopg://ddb_user:ddb_password@localhost:5434/taxi_node2",
+    ),
+    "node3": os.getenv(
+        "SEED_NODE3_URL",
+        "postgresql+psycopg://ddb_user:ddb_password@localhost:5435/taxi_node3",
+    ),
 }
 
 
@@ -82,6 +92,14 @@ def main():
     for engine in engines.values():
         SQLModel.metadata.create_all(engine)
 
+    # --if-empty: skip seeding when Node 1 already has data (used by docker compose)
+    if "--if-empty" in sys.argv:
+        with Session(engines["node1"]) as session:
+            existing = session.exec(text("SELECT COUNT(*) FROM taxi_trips")).one()
+        if int(existing[0] if hasattr(existing, "__getitem__") else existing) > 0:
+            print("Node 1 already has data; skipping seed.")
+            return
+
     now = datetime.now(timezone.utc)
     node1_rows, node2_rows, node3_rows = [], [], []
 
@@ -106,6 +124,14 @@ def main():
         with Session(engine) as session:
             session.exec(text("TRUNCATE TABLE taxi_trips RESTART IDENTITY;"))
             session.bulk_save_objects(batches[name])
+            session.commit()
+            # keep the trip_id sequence ahead of the seeded ids (auto-assigned inserts)
+            session.exec(
+                text(
+                    "SELECT setval(pg_get_serial_sequence('taxi_trips', 'trip_id'), "
+                    "COALESCE((SELECT MAX(trip_id) FROM taxi_trips), 0) + 1, false)"
+                )
+            )
             session.commit()
         print(f"Seeded {name}: {len(batches[name])} rows")
 

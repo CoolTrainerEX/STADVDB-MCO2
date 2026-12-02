@@ -202,6 +202,7 @@ app.add_middleware(
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost",
+        "http://127.0.0.1",
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
@@ -217,9 +218,11 @@ def health():
                 select(ReplicationLog).where(ReplicationLog.status == "PENDING")
             ).all()
         )
+        trip_count = session.exec(text("SELECT COUNT(*) FROM taxi_trips")).one()[0]
     return {
         "node_id": NODE_ID,
         "status": "ok",
+        "trip_count": int(trip_count),
         "pending_replications": pending,
         "failures_enabled": _SIMULATE_FAILURES,
     }
@@ -338,10 +341,19 @@ async def create_trip(
         session.refresh(trip)
         session.refresh(log_entry)
         log_id = log_entry.log_id
+        tx_id = log_entry.tx_id
         trip_out = trip.model_dump(mode="json")
 
     synced = await push_log_entry(log_id)
-    return {"served_by_node": NODE_ID, "replicated_immediately": synced, "trip": trip_out}
+    return {
+        "served_by_node": NODE_ID,
+        "tx_id": tx_id,
+        "operation": "INSERT",
+        "replicate_to": peer_id,
+        "replicated_immediately": synced,
+        "processed_at": datetime.now(timezone.utc).isoformat(),
+        "trip": trip_out,
+    }
 
 
 @app.put("/trips/{trip_id}")
@@ -405,6 +417,7 @@ async def update_trip(
                 session.refresh(trip)
                 session.refresh(log_entry)
                 log_id = log_entry.log_id
+                tx_id = log_entry.tx_id
                 trip_out = trip.model_dump(mode="json")
                 break
         except DBAPIError as exc:
@@ -415,7 +428,15 @@ async def update_trip(
             raise HTTPException(status_code=409, detail=f"Transaction conflict ({sqlstate})")
 
     synced = await push_log_entry(log_id)
-    return {"served_by_node": NODE_ID, "replicated_immediately": synced, "trip": trip_out}
+    return {
+        "served_by_node": NODE_ID,
+        "tx_id": tx_id,
+        "operation": "UPDATE",
+        "replicate_to": peer_id,
+        "replicated_immediately": synced,
+        "processed_at": datetime.now(timezone.utc).isoformat(),
+        "trip": trip_out,
+    }
 
 
 @app.delete("/trips/{trip_id}")
@@ -466,9 +487,18 @@ async def delete_trip(
         session.commit()
         session.refresh(log_entry)
         log_id = log_entry.log_id
+        tx_id = log_entry.tx_id
 
     synced = await push_log_entry(log_id)
-    return {"served_by_node": NODE_ID, "deleted_trip_id": trip_id, "replicated_immediately": synced}
+    return {
+        "served_by_node": NODE_ID,
+        "tx_id": tx_id,
+        "operation": "DELETE",
+        "replicate_to": peer_id,
+        "deleted_trip_id": trip_id,
+        "replicated_immediately": synced,
+        "processed_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 # --- simulated failure state (per-node, set via env or endpoint) ---
@@ -546,6 +576,32 @@ def list_outbox():
                     "operation": e.operation,
                     "trip_id": e.trip_id,
                     "payload_json": e.payload_json,
+                    "created_at": e.created_at.isoformat() if e.created_at else None,
+                }
+                for e in entries
+            ],
+        }
+
+
+# --- REPLICATION LOG: full history (PENDING + SYNCED) for the activity log UI ---
+@app.get("/internal/replication-log")
+def replication_log(limit: int = 100, tx_id: Optional[str] = None):
+    with Session(engine) as session:
+        stmt = select(ReplicationLog).order_by(ReplicationLog.log_id.desc())
+        if tx_id:
+            stmt = stmt.where(ReplicationLog.tx_id == tx_id)
+        entries = session.exec(stmt.limit(min(max(limit, 1), 500))).all()
+        return {
+            "node_id": NODE_ID,
+            "entries": [
+                {
+                    "log_id": e.log_id,
+                    "tx_id": e.tx_id,
+                    "source_node": NODE_ID,
+                    "target_node": e.target_node,
+                    "operation": e.operation,
+                    "trip_id": e.trip_id,
+                    "status": e.status,
                     "created_at": e.created_at.isoformat() if e.created_at else None,
                 }
                 for e in entries
